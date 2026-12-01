@@ -113,7 +113,7 @@ custom_components/plant_care/
 ├── light_control.py    one controller per grow light
 ├── dli.py              one coordinator per measured plant
 ├── feed.py             what "outstanding" means, in one place
-├── notifier.py         pushes each new feed item once, to its owner's action
+├── notifier.py         pushes each new feed item once, retracts it when it goes
 ├── store.py            durable events, flags, killswitch stamps, DLI history
 ├── claims.py           pins every entity through the config bridge
 └── sensor.py, binary_sensor.py, button.py, switch.py, dashboards/
@@ -281,6 +281,15 @@ because Home Assistant restarts far more often than a plant is watered and every
 restart would otherwise re-send everything outstanding. It is kept per action,
 so a missing phone is retried without the others repeating and a plant handed to
 a new owner reaches them.
+
+**What leaves the feed leaves the phone.** Each item is its own notification,
+tagged with that key, and when the key leaves the feed (watered, battery
+replaced, plant handed to someone else) the notification is retracted with the
+Companion app's `clear_notification`. Items are separate notifications for this
+reason: one notification holding several items could not drop just one. So
+every action in `owners` and `system_notify` must reach Companion apps, directly
+or through a notify group. Any other target would show `clear_notification` as
+the message.
 
 **The feed sensors render themselves.** Each carries the count as its state,
 the items as `items`, and the same list rendered as `markdown`. The generated

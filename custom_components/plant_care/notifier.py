@@ -1,4 +1,4 @@
-"""Pushing new feed items to whoever owns the plant.
+"""Pushing new feed items to whoever owns the plant, and retracting them.
 
 The feed is a sensor, and a sensor is only read by whoever happens to be
 looking. A silent probe found on the dashboard three days later has already
@@ -13,10 +13,17 @@ announced again. The announced set is persisted, because Home Assistant
 restarts far more often than a plant is watered and every restart would
 otherwise re-send everything still outstanding.
 
+A key that leaves the feed is also retracted from the phone it went to: a
+watered plant should not still be asking for water. That is why each item is
+its own notification, tagged with its key — one notification covering several
+items could not lose one of them. Retraction is the Companion app's
+`clear_notification` message, so every action named in the config must reach
+Companion apps; any other notify target would show that message as text.
+
 Each item goes to one action: its owner's, or `system_notify` for a fault that
 belongs to no plant. The announced set is kept per action, so a missing phone
-is retried without the others repeating and a plant handed to a new owner
-reaches them.
+is retried without the others repeating, and a plant handed to a new owner
+reaches them and is retracted from the old one.
 """
 
 from __future__ import annotations
@@ -31,7 +38,7 @@ from homeassistant.exceptions import ServiceNotFound
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.event import async_track_time_interval
 
-from .const import RECOMPUTE_INTERVAL, SIGNAL_CARE_UPDATED
+from .const import DOMAIN, RECOMPUTE_INTERVAL, SIGNAL_CARE_UPDATED
 from .feed import all_items
 
 if TYPE_CHECKING:
@@ -40,6 +47,9 @@ if TYPE_CHECKING:
 _LOGGER = logging.getLogger(__name__)
 
 TITLE = "Plants"
+
+# The Companion app's command for removing the notification with a given tag.
+CLEAR_NOTIFICATION = "clear_notification"
 
 
 def item_key(item: dict[str, Any]) -> str:
@@ -50,6 +60,11 @@ def item_key(item: dict[str, Any]) -> str:
     """
     subject = item.get("task") or item.get("fixture") or ""
     return f"{item.get('plant')}.{item['kind']}.{subject}"
+
+
+def item_tag(key: str) -> str:
+    """The notification tag for an item: what replaces or retracts it."""
+    return f"{DOMAIN}.{key}"
 
 
 def item_line(item: dict[str, Any]) -> str:
@@ -142,26 +157,47 @@ class FeedNotifier:
             for action, keyed in current.items()
         }
         new = {action: items for action, items in new.items() if items}
+        resolved = {
+            action: sorted(keys - current.get(action, {}).keys())
+            for action, keys in self._announced.items()
+        }
+        resolved = {action: keys for action, keys in resolved.items() if keys}
 
         snapshot = {action: set(keyed) for action, keyed in current.items()}
         changed = snapshot != self._announced
         self._announced = snapshot
         if changed:
-            self._hass.async_create_task(self._async_push(new))
+            self._hass.async_create_task(self._async_push(new, resolved))
 
-    async def _async_push(self, new: dict[str, list[dict[str, Any]]]) -> None:
-        for action, items in new.items():
-            domain, service = action.split(".", 1)
+    async def _async_push(
+        self,
+        new: dict[str, list[dict[str, Any]]],
+        resolved: dict[str, list[str]],
+    ) -> None:
+        for action, keys in resolved.items():
             try:
-                await self._hass.services.async_call(
-                    domain,
-                    service,
-                    {
-                        "title": TITLE,
-                        "message": "\n".join(item_line(item) for item in items),
-                    },
-                    blocking=True,
-                )
+                for key in keys:
+                    await self._async_notify(
+                        action,
+                        {"message": CLEAR_NOTIFICATION, "data": {"tag": item_tag(key)}},
+                    )
+            except ServiceNotFound:
+                # The action was removed since it was told; there is nothing
+                # left to retract through.
+                _LOGGER.debug("plant_care: cannot retract from missing %s", action)
+
+        for action, items in new.items():
+            try:
+                for item in items:
+                    await self._async_notify(
+                        action,
+                        {
+                            "title": TITLE,
+                            "message": item_line(item),
+                            # `group` stacks them on Android; iOS groups by app.
+                            "data": {"tag": item_tag(item_key(item)), "group": DOMAIN},
+                        },
+                    )
             except ServiceNotFound:
                 # Forget these, for this action only, so the next recompute
                 # tries again rather than marking them announced when nobody
@@ -177,3 +213,7 @@ class FeedNotifier:
                     len(items),
                 )
         await self._data.event_log.async_set_announced(self._announced)
+
+    async def _async_notify(self, action: str, data: dict[str, Any]) -> None:
+        domain, service = action.split(".", 1)
+        await self._hass.services.async_call(domain, service, data, blocking=True)

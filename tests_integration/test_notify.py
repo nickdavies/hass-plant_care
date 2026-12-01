@@ -2,9 +2,9 @@
 
 The feed is a sensor, and nobody watches a sensor. These pin the contract of
 the one thing that leaves the dashboard: each item is pushed the moment it
-appears, never again while it stays, again if it comes back, not at all
-because Home Assistant restarted — and to its owner's action, with a fault
-belonging to no plant going to `system_notify`.
+appears, never again while it stays, retracted when it goes, again if it comes
+back, not at all because Home Assistant restarted — and to its owner's action,
+with a fault belonging to no plant going to `system_notify`.
 """
 
 from __future__ import annotations
@@ -24,7 +24,12 @@ from pytest_homeassistant.common import (
 )
 
 from custom_components.plant_care.model import parse
-from custom_components.plant_care.notifier import FeedNotifier, item_key, item_line
+from custom_components.plant_care.notifier import (
+    CLEAR_NOTIFICATION,
+    FeedNotifier,
+    item_key,
+    item_line,
+)
 from custom_components.plant_care.store import STORAGE_KEY, STORAGE_VERSION, EventLog
 
 from .conftest import (
@@ -77,8 +82,24 @@ async def days_pass(hass: HomeAssistant, freezer: FrozenDateTimeFactory, days: i
     await hass.async_block_till_done()
 
 
+BATTERY_TAG = "plant_care.passionfruit.battery_low."
+
+
+def pushes(calls) -> list:
+    return [call for call in calls if call.data["message"] != CLEAR_NOTIFICATION]
+
+
+def retracted(calls) -> list[str]:
+    """The tags retracted, in order."""
+    return [
+        call.data["data"]["tag"]
+        for call in calls
+        if call.data["message"] == CLEAR_NOTIFICATION
+    ]
+
+
 def mentions(calls, text: str) -> int:
-    return sum(1 for call in calls if text in call.data["message"])
+    return sum(1 for call in pushes(calls) if text in call.data["message"])
 
 
 class TestPushOnce:
@@ -94,6 +115,7 @@ class TestPushOnce:
         assert len(calls) == 1
         assert calls[0].data["title"] == "Plants"
         assert calls[0].data["message"].startswith("Passionfruit: Probe battery low")
+        assert calls[0].data["data"]["tag"] == BATTERY_TAG
 
     async def test_the_same_fault_is_not_pushed_again(self, notified) -> None:
         hass, phones = notified
@@ -102,16 +124,44 @@ class TestPushOnce:
         await battery_reads(hass, 9, 60.6)
         assert len(phones["nick"]) == 1
 
-    async def test_clearing_is_silent_and_a_return_is_pushed_again(
+    async def test_clearing_retracts_and_a_return_is_pushed_again(
         self, notified
     ) -> None:
         hass, phones = notified
         await battery_reads(hass, 10, 60.5)
         await battery_reads(hass, 85, 60.6)
-        assert len(phones["nick"]) == 1
+        assert len(pushes(phones["nick"])) == 1
+        assert retracted(phones["nick"]) == [BATTERY_TAG]
 
         await battery_reads(hass, 10, 60.7)
-        assert len(phones["nick"]) == 2
+        assert len(pushes(phones["nick"])) == 2
+        assert retracted(phones["nick"]) == [BATTERY_TAG]
+
+    async def test_items_arriving_together_are_separate_notifications(
+        self, notified, freezer: FrozenDateTimeFactory
+    ) -> None:
+        """So one can be retracted while the other stays."""
+        hass, phones = notified
+        await battery_reads(hass, 10, 60.5)
+        await days_pass(hass, freezer, 5)
+
+        tags = [call.data["data"]["tag"] for call in pushes(phones["nick"])]
+        assert len(tags) == len(set(tags)) > 1
+        assert all("\n" not in call.data["message"] for call in phones["nick"])
+
+    async def test_a_fault_gone_while_home_assistant_was_down_is_retracted(
+        self, hass: HomeAssistant
+    ) -> None:
+        """The persisted set still holds it; the first evaluation after start
+        finds it missing from the feed."""
+        await Store(hass, STORAGE_VERSION, STORAGE_KEY).async_save(
+            {"announced": {"notify.nick": ["passionfruit.battery_low."]}}
+        )
+        phones = mock_phones(hass)
+        await setup_notifying(hass)
+
+        assert retracted(phones["nick"]) == [BATTERY_TAG]
+        assert pushes(phones["nick"]) == []
 
     async def test_a_restart_does_not_re_push_what_is_still_outstanding(
         self, notified
@@ -190,10 +240,11 @@ class TestRouting:
         assert len(frozen) == 1
         assert "study_shelf" in frozen[0].data["message"]
 
-    async def test_a_plant_handed_to_a_new_owner_is_told_to_them(
+    async def test_a_plant_handed_to_a_new_owner_moves_to_their_phone(
         self, notified
     ) -> None:
-        """The old owner already heard; the new one has not."""
+        """The new owner has not heard; the old one's copy is no longer theirs
+        to act on."""
         hass, phones = notified
         await battery_reads(hass, 10, 60.5)
         assert len(phones["nick"]) == 1
@@ -210,7 +261,8 @@ class TestRouting:
 
         assert len(phones["britta"]) == 1
         assert "Passionfruit" in phones["britta"][0].data["message"]
-        assert len(phones["nick"]) == 1
+        assert len(pushes(phones["nick"])) == 1
+        assert retracted(phones["nick"]) == [BATTERY_TAG]
 
 
 class TestMissingAction:
